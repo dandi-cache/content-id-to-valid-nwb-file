@@ -9,6 +9,7 @@ The NWB Inspector is a living resource — its checks change over time — so th
 
 - **Update** (`code/update.py`, every four hours): assesses content IDs that have never been processed.
 - **Refresh** (`code/refresh.py`, daily): re-assesses already-processed content IDs, oldest-checked first, in a fixed daily batch.
+  A content ID recorded without ever being opened, because an earlier version of this cache could not resolve its path through the DANDI API, comes before all of them.
 
 Both run inside a pinned container image (see `containers/Dockerfile`) that is itself rebuilt monthly (and on every dependency-affecting change), so refreshed entries are checked against a recent NWB Inspector release.
 

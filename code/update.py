@@ -1,8 +1,8 @@
 """Assess which of the NWB assets upstream are valid, according to the NWB Inspector.
 
-Each content ID is resolved to an S3 URL through the tokenless DANDI API, streamed rather than
-downloaded, and inspected with the `dandi` configuration at the CRITICAL threshold. A file is
-valid when it opens and the inspector reports nothing.
+Each content ID is streamed straight from the archive's public bucket, where the content ID names
+the bytes, rather than downloaded, and inspected with the `dandi` configuration at the CRITICAL
+threshold. A file is valid when it opens and the inspector reports nothing.
 
 `code/refresh.py` is this same operation over a different batch, so it calls `main` below rather
 than repeating any of it.
@@ -20,13 +20,17 @@ import dandi_cache_utils as dandi_cache
 CHECKED_AT = "content_id_to_checked_at.jsonl"
 MESSAGES = "content_id_to_messages.jsonl"
 
-# Resolving an asset, opening it and inspecting it fail for unrelated reasons, and a week of
-# failures is only triageable when each kind has its own log.
+# Opening a file and inspecting it fail for unrelated reasons, and a week of failures is only
+# triageable when each kind has its own log.
 STAGES = {
-    "retrieving asset information from the DANDI API": "dandi_api_errors.txt",
     "opening the NWB file": "file_open_errors.txt",
     "running the NWB Inspector": "nwb_inspector_errors.txt",
 }
+
+# The stage that resolved a path through the DANDI API, which this cache no longer does. A content
+# ID recorded with an error at it was never opened, so its record says nothing about the file, and
+# the refresh takes it before anything it actually assessed.
+UNRESOLVED_STAGE = "retrieving asset information from the DANDI API"
 
 
 # Opening and inspecting a file happens in a child process, one per file. HDF5, pynwb and the
@@ -49,6 +53,35 @@ def _exception_like(type_name: str, message: str, details: str) -> Exception:
     return error
 
 
+def content_url(*, content_id: str, path: str) -> str:
+    """The public URL of the content a content ID names, for a streaming reader.
+
+    Not looked up by path through the DANDI API. The API finds a path in the Dandiset's most recent
+    published version, while upstream lists a path from whichever version holds it, often only the
+    draft, so every asset added since the last publication was not found. A path can also hold other
+    content in another version. The content ID names exactly the bytes this cache answers for.
+
+    The path only says whether the content is an HDF5 blob or a Zarr store.
+    """
+    if dandi_cache.nwb.is_zarr_path(path):
+        url = f"{dandi_cache.s3.PUBLIC_BASE_URL}/{dandi_cache.s3.zarr_key(content_id)}/"
+    else:
+        url = dandi_cache.s3.blob_url(content_id)
+    return url
+
+
+def select_refresh(*, candidates, checked_at: dict, messages: dict, limit: int | None) -> list:
+    """The recorded content IDs to re-assess, those never opened first, then the oldest-checked."""
+    never_opened = {
+        content_id
+        for content_id, reason in messages.items()
+        if str(reason.get("error", "")).startswith(f"{UNRESOLVED_STAGE}:")
+    }
+    last_opened = {content_id: date for content_id, date in checked_at.items() if content_id not in never_opened}
+    batch = dandi_cache.select_stale(candidates, last_opened, limit=limit)
+    return batch
+
+
 def main(*, operation: str = "update") -> None:
     dataset, arguments = dandi_cache.open_dataset(operation=operation)
     nwb_files = dataset.read_input()
@@ -57,7 +90,6 @@ def main(*, operation: str = "update") -> None:
     checked_at = dataset.read_output_lookup(CHECKED_AT)
     messages = dataset.read_output_lookup(MESSAGES)
 
-    resolver = dandi_cache.api.AssetResolver()
     inspector_config = dandi_cache.nwb.inspector_config()
     # Loaded here, before any child is forked, so each child inherits them rather than importing
     # them again for every file.
@@ -94,12 +126,9 @@ def main(*, operation: str = "update") -> None:
 
     def assess(content_id, item) -> bool:
         dandiset_id, path = dandi_cache.api.split_location(nwb_files[content_id])
+        url = content_url(content_id=content_id, path=path)
         # Reported with any failure, so an error log names the asset rather than only its content ID.
-        item.context.update({"dandiset ID": dandiset_id, "path": path})
-
-        item.stage = "retrieving asset information from the DANDI API"
-        url = resolver.content_url(dandiset_id, path)
-        item.context["URL"] = url
+        item.context.update({"dandiset ID": dandiset_id, "path": path, "URL": url})
 
         # A timeout or a child that died is logged with opening the file, which is where a stream
         # that hangs or a file too large for memory shows up.
@@ -120,9 +149,10 @@ def main(*, operation: str = "update") -> None:
         # What is already recorded and still listed upstream. Picking up new content IDs is the
         # update's job, and an asset the upstream has since dropped is left alone rather than
         # re-fetched.
-        batch = dandi_cache.select_stale(
-            validity.keys() & nwb_files.keys(),
-            checked_at,
+        batch = select_refresh(
+            candidates=validity.keys() & nwb_files.keys(),
+            checked_at=checked_at,
+            messages=messages,
             limit=limit,
         )
     else:
