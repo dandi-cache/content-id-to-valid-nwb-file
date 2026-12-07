@@ -33,6 +33,9 @@ UNRESOLVED = {
     )
 }
 
+# Recorded for a Zarr store opened at the URL the DANDI API gave, which named nothing.
+UNREAD_ZARR = {"error": "opening the NWB file: PathNotFoundError: nothing found at path ''"}
+
 
 @pytest.mark.parametrize(
     ("messages", "limit", "expected"),
@@ -41,9 +44,22 @@ UNRESOLVED = {
         ({}, 2, ["old", "middle"]),
         # A content ID never opened comes first, however recently it was stamped.
         ({"new": UNRESOLVED}, 2, ["new", "old"]),
+        # So does a Zarr store that was never read, because the URL it was opened at named nothing.
+        ({"new": UNREAD_ZARR}, 2, ["new", "old"]),
+        # Both kinds come ahead of everything that was assessed.
+        ({"new": UNRESOLVED, "middle": UNREAD_ZARR}, 3, ["middle", "new", "old"]),
         # Any other recorded reason is an assessment, and keeps its place.
         (
             {"new": {"error": "opening the NWB file: OSError: boom"}, "middle": {"messages": ["x"]}},
+            2,
+            ["old", "middle"],
+        ),
+        # The same words from another stage, or among inspector messages, are an assessment too.
+        (
+            {
+                "new": {"error": "running the NWB Inspector: PathNotFoundError: nothing found at path ''"},
+                "middle": {"messages": ["nothing found at path ''"]},
+            },
             2,
             ["old", "middle"],
         ),
