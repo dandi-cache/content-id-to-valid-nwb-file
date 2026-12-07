@@ -32,6 +32,12 @@ STAGES = {
 # the refresh takes it before anything it actually assessed.
 UNRESOLVED_STAGE = "retrieving asset information from the DANDI API"
 
+# What opening a Zarr store failed with while this cache took the store's URL from the DANDI API.
+# That URL named nothing, so no store was ever read and the record says nothing about the file
+# either. A store opened at the URL its content ID names does not fail this way, so the error
+# leaves the record, and the record its place at the front, once it is re-assessed.
+UNREAD_ZARR_ERROR = "opening the NWB file: PathNotFoundError: nothing found at path ''"
+
 
 # Opening and inspecting a file happens in a child process, one per file. HDF5, pynwb and the
 # inspector keep hold of memory that is never given back, about 5 MB for every file inspected in
@@ -75,7 +81,7 @@ def select_refresh(*, candidates, checked_at: dict, messages: dict, limit: int |
     never_opened = {
         content_id
         for content_id, reason in messages.items()
-        if str(reason.get("error", "")).startswith(f"{UNRESOLVED_STAGE}:")
+        if str(reason.get("error", "")).startswith(f"{UNRESOLVED_STAGE}:") or reason.get("error") == UNREAD_ZARR_ERROR
     }
     last_opened = {content_id: date for content_id, date in checked_at.items() if content_id not in never_opened}
     batch = dandi_cache.select_stale(candidates, last_opened, limit=limit)
