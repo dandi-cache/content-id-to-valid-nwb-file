@@ -1,5 +1,9 @@
-"""Tests for how `code/update.py` locates content and chooses what the refresh re-assesses."""
+"""Tests for how `code/update.py` locates content, inspects it and chooses what the refresh re-assesses."""
 
+import datetime
+
+import dandi_cache_utils as dandi_cache
+import pynwb
 import pytest
 import update
 
@@ -36,6 +40,22 @@ UNRESOLVED = {
 # Recorded for a Zarr store opened at the URL the DANDI API gave, which named nothing.
 UNREAD_ZARR = {"error": "opening the NWB file: PathNotFoundError: nothing found at path ''"}
 
+# Recorded, as `str(InspectorMessage)`, for a file whose video is a sibling asset a stream cannot see.
+EXTERNAL_FILE_MESSAGE = (
+    "InspectorMessage(\n"
+    "    message=\"The external file 'video.mp4' does not exist. Please confirm the relative location to the"
+    ' NWBFile.",\n'
+    "    importance=<Importance.CRITICAL: 2>,\n"
+    "    severity=<Severity.LOW: 1>,\n"
+    "    check_function_name='check_image_series_external_file_valid',\n"
+    "    object_type='ImageSeries',\n"
+    "    object_name='video',\n"
+    "    location='/acquisition/video',\n"
+    "    file_path=None\n"
+    ")"
+)
+SKIPPED_CHECK_FAILURE = {"messages": [EXTERNAL_FILE_MESSAGE]}
+
 
 @pytest.mark.parametrize(
     ("messages", "limit", "expected"),
@@ -48,9 +68,26 @@ UNREAD_ZARR = {"error": "opening the NWB file: PathNotFoundError: nothing found 
         ({"new": UNREAD_ZARR}, 2, ["new", "old"]),
         # Both kinds come ahead of everything that was assessed.
         ({"new": UNRESOLVED, "middle": UNREAD_ZARR}, 3, ["middle", "new", "old"]),
+        # So does a file failed only by the check that is now skipped.
+        ({"new": SKIPPED_CHECK_FAILURE}, 2, ["new", "old"]),
+        # Or by that check among others, since its record no longer says what an inspection would.
+        ({"new": {"messages": ["other", EXTERNAL_FILE_MESSAGE]}}, 2, ["new", "old"]),
+        # All three kinds come ahead of everything that was assessed.
+        ({"new": UNRESOLVED, "middle": SKIPPED_CHECK_FAILURE}, 3, ["middle", "new", "old"]),
         # Any other recorded reason is an assessment, and keeps its place.
         (
             {"new": {"error": "opening the NWB file: OSError: boom"}, "middle": {"messages": ["x"]}},
+            2,
+            ["old", "middle"],
+        ),
+        # The skipped check's words in an error, or another check's message, are an assessment too.
+        (
+            {
+                "new": {
+                    "error": "running the NWB Inspector: check_function_name='check_image_series_external_file_valid'"
+                },
+                "middle": {"messages": ["check_function_name='check_image_series_external_file_relative'"]},
+            },
             2,
             ["old", "middle"],
         ),
@@ -71,3 +108,39 @@ def test_select_refresh_takes_never_opened_first(messages, limit, expected):
     batch = update.select_refresh(candidates=checked_at.keys(), checked_at=checked_at, messages=messages, limit=limit)
 
     assert batch == expected
+
+
+def write_nwbfile_with_external_video(path, /):
+    """Write an NWB file whose ImageSeries names a video beside it that does not exist, as when streamed."""
+    nwbfile = pynwb.NWBFile(
+        session_description="A session with an external video.",
+        identifier="external-video",
+        session_start_time=datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC),
+    )
+    nwbfile.add_acquisition(
+        pynwb.image.ImageSeries(
+            name="video", external_file=["video.mp4"], format="external", starting_frame=[0], rate=30.0, num_samples=1
+        )
+    )
+    with pynwb.NWBHDF5IO(path, mode="w") as io:
+        io.write(nwbfile)
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        # The DANDI configuration alone reports the missing video, which is what failed these files.
+        (dandi_cache.nwb.inspector_config, True),
+        # This cache's configuration skips that check.
+        (update.load_inspector_config, False),
+    ],
+)
+def test_external_file_check_is_skipped(tmp_path, config, expected):
+    path = tmp_path / "external_video.nwb"
+    write_nwbfile_with_external_video(path)
+
+    with pynwb.NWBHDF5IO(path, mode="r") as io:
+        messages = dandi_cache.nwb.inspect_nwbfile_object(io.read(), config=config())
+    reported = any(update.SKIPPED_CHECK_MESSAGE in message for message in messages)
+
+    assert reported == expected
