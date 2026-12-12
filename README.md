@@ -3,6 +3,9 @@
 A one-to-one mapping from content IDs to their NWB validity, restricted to the NWB assets listed in [`content-id-to-nwb-file`](https://github.com/dandi-cache/content-id-to-nwb-file).
 
 For each content ID, the corresponding asset is streamed directly from the DANDI Archive — HDF5 NWB files with [`remfile`](https://github.com/flatironinstitute/remfile), and Zarr NWB stores (`.nwb.zarr`) with [`hdmf-zarr`](https://github.com/hdmf-dev/hdmf-zarr) — and inspected with the [NWB Inspector](https://github.com/NeurodataWithoutBorders/nwbinspector) using the `dandi` configuration at the `CRITICAL` importance threshold.
+One check is skipped, `check_image_series_external_file_valid`.
+It looks for each relative `ImageSeries.external_file` beside the NWB file on local disk.
+A streamed file has nothing beside it, so the check failed even when the videos were present on the archive as sibling assets.
 A file is `valid` when it opens successfully and the inspector reports no `CRITICAL` issues; otherwise the record carries either the inspector messages found or the reason the file could not even be opened (e.g. a network/API error).
 
 The NWB Inspector is a living resource — its checks change over time — so this cache is kept fresh two ways:
@@ -11,6 +14,7 @@ The NWB Inspector is a living resource — its checks change over time — so th
 - **Refresh** (`code/refresh.py`, daily): re-assesses already-processed content IDs, oldest-checked first, in a fixed daily batch.
   A content ID recorded without ever being opened, because an earlier version of this cache could not resolve its path through the DANDI API, comes before all of them.
   So does a Zarr store recorded as `nothing found at path ''`, because that version opened it at a URL that named nothing.
+  So does any record whose messages include `check_image_series_external_file_valid`, because it was assessed with that check still run.
 
 Both run inside a pinned container image (see `containers/Dockerfile`) that is itself rebuilt monthly (and on every dependency-affecting change), so refreshed entries are checked against a recent NWB Inspector release.
 

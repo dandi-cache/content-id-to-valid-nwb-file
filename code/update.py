@@ -2,7 +2,8 @@
 
 Each content ID is streamed straight from the archive's public bucket, where the content ID names
 the bytes, rather than downloaded, and inspected with the `dandi` configuration at the CRITICAL
-threshold. A file is valid when it opens and the inspector reports nothing.
+threshold, less the one check a streamed file cannot pass (see `SKIPPED_CHECK`). A file is valid
+when it opens and the inspector reports nothing.
 
 `code/refresh.py` is this same operation over a different batch, so it calls `main` below rather
 than repeating any of it.
@@ -37,6 +38,14 @@ UNRESOLVED_STAGE = "retrieving asset information from the DANDI API"
 # either. A store opened at the URL its content ID names does not fail this way, so the error
 # leaves the record, and the record its place at the front, once it is re-assessed.
 UNREAD_ZARR_ERROR = "opening the NWB file: PathNotFoundError: nothing found at path ''"
+
+# A streamed file has no sibling assets beside it, so a relative ImageSeries `external_file` (a
+# video stored as its own asset) can never resolve, and this check failed every file that has one.
+SKIPPED_CHECK = "check_image_series_external_file_valid"
+
+# How a message from that check reads in a recorded `{"messages": [...]}`. The check no longer runs,
+# so such a record is out of date, and the refresh takes it before anything assessed without it.
+SKIPPED_CHECK_MESSAGE = f"check_function_name='{SKIPPED_CHECK}'"
 
 
 # Opening and inspecting a file happens in a child process, one per file. HDF5, pynwb and the
@@ -76,14 +85,23 @@ def content_url(*, content_id: str, path: str) -> str:
     return url
 
 
+def load_inspector_config() -> dict:
+    """The DANDI configuration of the NWB Inspector, less the check a streamed file cannot pass."""
+    config = dandi_cache.nwb.inspector_config()
+    config["SKIP"] = [*config.get("SKIP", []), SKIPPED_CHECK]
+    return config
+
+
 def select_refresh(*, candidates, checked_at: dict, messages: dict, limit: int | None) -> list:
-    """The recorded content IDs to re-assess, those never opened first, then the oldest-checked."""
-    never_opened = {
+    """The recorded content IDs to re-assess, those with an outdated record first, then the oldest-checked."""
+    outdated = {
         content_id
         for content_id, reason in messages.items()
-        if str(reason.get("error", "")).startswith(f"{UNRESOLVED_STAGE}:") or reason.get("error") == UNREAD_ZARR_ERROR
+        if str(reason.get("error", "")).startswith(f"{UNRESOLVED_STAGE}:")
+        or reason.get("error") == UNREAD_ZARR_ERROR
+        or any(SKIPPED_CHECK_MESSAGE in str(message) for message in reason.get("messages", []))
     }
-    last_opened = {content_id: date for content_id, date in checked_at.items() if content_id not in never_opened}
+    last_opened = {content_id: date for content_id, date in checked_at.items() if content_id not in outdated}
     batch = dandi_cache.select_stale(candidates, last_opened, limit=limit)
     return batch
 
@@ -96,7 +114,7 @@ def main(*, operation: str = "update") -> None:
     checked_at = dataset.read_output_lookup(CHECKED_AT)
     messages = dataset.read_output_lookup(MESSAGES)
 
-    inspector_config = dandi_cache.nwb.inspector_config()
+    inspector_config = load_inspector_config()
     # Loaded here, before any child is forked, so each child inherits them rather than importing
     # them again for every file.
     import h5py  # noqa: F401
